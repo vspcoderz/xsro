@@ -1,86 +1,103 @@
 # XSRO Design Review
 
-This is a well-documented draft, and the limitations section is unusually honest. But the design has a structural problem at its core: **the time-based rotation mechanism adds cost and complexity without adding security**, because the actual root of trust is the Refresh Secret. Below are the flaws, ordered roughly by severity.
+**Review scope:** Findings below assess the original design proposal in `RESEARCH.md`, not a production deployment. A TypeScript reference prototype now exists, but it has not received an independent security audit.
 
----
+## Findings
 
-## 1. Fundamental design flaws
+### High: the Refresh Secret can unlock every retained epoch
 
-### F1 — The rotation is decorative in both of its roles
+**Evidence:** The proposal derives each epoch's archive-encryption key from a permanent Refresh Secret and an epoch counter, then retains the encrypted private keys.
 
-There are only two reasons to rotate keys, and XSRO's mechanism fails both:
+**Impact:** If an attacker obtains that secret and the archive ciphertexts, the attacker can derive archive keys for past epochs and attempt to recover all retained private keys. The design does not provide forward secrecy through rotation. Loss of the secret can also make the entire archive unrecoverable.
 
-**As storage rotation (limiting blast radius of key theft):** You don't need per-epoch RSA keypairs for this. `HKDF(RefreshSecret, epoch)` as a wrapping KEK over a *single* long-lived private key (or over retained DEKs) achieves identical protection. Asymmetric rotation here is redundant with the HKDF layer you already have.
+**Recommendation:** Treat the Refresh Secret as a high-impact root of trust. Define protected storage, backups, rotation, revocation, and recovery authorization. State clearly that historical recovery means retained history remains exposed to compromise of this root.
 
-**As sender-facing rotation (limiting the window if an epoch key leaks):** This only works if (a) senders fetch fresh manifests promptly and (b) old private keys are *deleted*. XSRO retains every private key forever in archives. So even if an attacker steals epoch keys E₀…Eₙ, they decrypt all traffic from those epochs anyway via the archives. The exposure window never actually shrinks — retention defeats rotation.
+### High: key distribution and missed-epoch behavior are unspecified
 
-Net result: an attacker who steals the Refresh Secret decrypts *everything, forever*; an attacker who steals only the active private key gets one epoch. That's the entire security delta, and it's the same delta you'd get from a plain passphrase-encrypted keystore.
+**Evidence:** Senders are expected to obtain time-dependent public-key manifests, but the design does not define freshness, stale-manifest behavior, key identifiers, clock-skew policy, or recovery when the recipient is offline.
 
-### F2 — The Refresh Secret lives in RAM every 60 seconds
+**Impact:** A sender may encrypt to a key the recipient cannot identify or restore. Requiring frequent manifest retrieval undermines disconnected/serverless operation; indefinite caching undermines effective rotation.
 
-The containment property (per-epoch compromise) only holds if an attacker can get the active private key *without* the Refresh Secret. But the Refresh Secret is processed every epoch boundary (HMAC → HKDF → AES-GCM archive operation), so it is in process memory every minute, forever. Any heap scrape, core dump, infostealer, or code-execution bug on the recipient device grabs it along with everything else.
+**Recommendation:** Bind each envelope to the exact authenticated key ID selected from a manifest. Define manifest lifetime, revocation, stale-key policy, offline behavior, and recovery before implementation.
 
-The only way to make the containment real is a counter-constrained secure element that outputs `HMAC(secret, current_epoch)` but refuses past counters. The design doesn't mention HSMs/SEs anywhere — and if you had one, you'd simply encrypt all keys under it and skip the epoch machinery entirely.
+### High: historical recovery and forward secrecy are conflated
 
-### F3 — The stated goal is self-contradictory
+**Evidence:** The design retains old private keys for historical decryption while listing forward secrecy as a security concern.
 
-"Forward secrecy" and "permanent historical recovery of all data" are mutually exclusive by definition. FS requires key erasure; XSRO's core feature is *never erasing anything*. The document admits rotating RSA keys doesn't give FS, but doesn't confront that the research question ("historical recovery + secure") resolves to "secure *only as long as the Refresh Secret is never compromised, ever*." That should be the headline claim, not a footnote in §11 — it defines the whole threat model.
+**Impact:** Retaining recoverable keys means old ciphertext remains recoverable through the archive path. Key erasure, a requirement for forward secrecy, conflicts with guaranteed recovery of the same key material.
 
-### F4 — RSA-3072 keygen every 60 seconds is operationally hostile
+**Recommendation:** Make recovery and forward secrecy separate, per-data-class decisions. Use a reviewed ratcheting protocol with erasure where forward secrecy is required; accept that erased messages cannot be restored.
 
-- ~525,600 keypairs/year/identity. RSA-3072 keygen runs ~100ms–1s+ on desktop hardware and *seconds* on low-power devices; that's 2–15 minutes of pure keygen CPU per identity per day, with power draw incompatible with the IoT claim in §10E.
-- Archive growth: ~1.7–2 KB per encrypted entry → **~1 GB/year/identity** of private keys that must be retained, synced, backed up, and eventually destroyed. Multiply by users.
-- Frequent keygen multiplies sensitivity to RNG failures (shared-prime factorization risks) and creates boot/wake latency spikes.
-- It also contradicts every cryptoperiod guideline (NIST SP 800-57 recommends far longer asymmetric cryptoperiods precisely because rotation of retained keys buys nothing).
+### Medium: frequent RSA generation is costly without demonstrated benefit
 
-The document acknowledges this in §14.9, but it's not an "optimization question" — it's the difference between the design being viable and not.
+**Evidence:** At a 60-second period, the design can create 525,600 RSA key pairs per identity per 365-day year and proposes archiving each expired private key.
 
-### F5 — Offline devices and clock skew cause silent data loss, and the epoch-labeling rule is unspecified
+**Impact:** Key generation, archive storage, backup, and synchronization costs scale with epoch count. The proposal does not show why this schedule materially improves security over a slower-changing recipient key plus separately protected DEKs and archives.
 
-RSA keygen is randomized, so a device that misses epochs *cannot* retroactively generate those keys. Now consider: recipient offline for 10 minutes, sender's clock ahead. Sender encrypts using the last published manifest but which epoch goes in the envelope — the sender's local clock epoch, or the epoch of the manifest key actually used? If the former, the recipient looks up an epoch it has no key for → undecryptable message. The spec must mandate "envelope epoch = epoch of the key used," and define skew tolerance, or every clock drift becomes a data-loss event. §14.4 gestures at this but the failure mode is worse than "sync questions" — it's a correctness bug in the normal path.
+**Recommendation:** Remove per-minute asymmetric key generation unless benchmarks and the threat model justify it. The rough archive estimate in `RESEARCH.md` is illustrative, not a measured result.
 
-### F6 — The manifest distribution paradox
+### Medium: envelope semantics are not fully authenticated or specified
 
-Decentralized, no servers — but senders must obtain an authenticated manifest *whose value depends on fetch cadence*. If senders cache manifests (any real implementation will), keys are effectively long-lived and rotation accomplishes nothing. If they must fetch every 60 seconds, you've reinvented a key-distribution service and abandoned "serverless." The design defers the actual hard problem (key authentication/distribution) to "fingerprint exchange" (TOFU), which is where every decentralized messaging system has historically failed. Also unspecified: manifest validity windows, identity-key rotation, and what happens on identity-key compromise (attacker signs malicious manifests → full impersonation; no transparency or revocation mechanism).
+**Evidence:** The envelope lists a version, epoch, IV, wrapped key, and ciphertext, but does not define canonical encoding, suite identifiers, key IDs, associated data, nonce rules, or replay handling.
 
----
+**Impact:** Different implementations may parse or bind fields differently. A valid AEAD ciphertext alone does not provide sender authentication or reject replayed messages.
 
-## 2. Protocol specification gaps
+**Recommendation:** Define a canonical, versioned format; bind relevant metadata to AEAD as associated data; define nonce uniqueness and chunking; and add explicit sender-authentication and replay policies where required.
 
-- **Unauthenticated metadata.** The spec never says the AES-GCM AAD must cover `version || epoch || wrappedKey`. Without it, the epoch tag and IV are tamperable — a DoS/fingerprinting lever even if not a confidentiality break.
-- **No algorithm identifiers or key IDs in the envelope.** No cipher-suite versioning, no recipient key fingerprint. This is how downgrade and cross-version confusion bugs happen. §14.9's "evaluate faster key-establishment alternatives" also implies primitives will change — the format needs agility now.
-- **No replay policy.** AES-GCM provides no replay protection; the envelope has no sequence number or message ID. "Replay attacks" appears in the threat list but the design has no mechanism addressing it, and duplicates are indistinguishable from new messages (amplification/DoS).
-- **No sender authentication.** Anyone with the public key can send; storage-flooding DoS is unmitigated, and encrypted-but-anonymous envelopes limit usefulness for messaging and APIs.
-- **Large-file chunking is undefined.** One random AES key per file with random 96-bit GCM IVs per chunk is fine to ~2³² chunks (NIST SP 800-38D bound) but a chunked format needs an explicit per-chunk nonce policy — use a streamable AEAD construction (e.g., Tink streaming AEAD) rather than improvising.
-- **Underspecified encodings.** Epoch counter byte encoding (endianness, width), OAEP hash/MGF1 choices, IV length, HKDF parameter mapping — all unstated. These are exactly where independent implementations diverge.
-- **Harvest-now-decrypt-later.** RSA-3072 + permanent ciphertext retention is maximally exposed to a future CRQC. If archived data is meant to stay confidential for years, wrap DEKs with a PQ KEM (ML-KEM / FIPS 203, ideally via HPKE, RFC 9180) instead of or alongside RSA.
-- **Time metadata leakage.** The epoch is public by design; it leaks send time to ±60s and enables traffic analysis — relevant for the messaging use case, never mentioned.
+**Prototype status:** The current example signs envelopes with Ed25519, checks against a caller-supplied sender key, binds core metadata as AEAD associated data, and requires a replay-store interface. Sender-key trust and durable replay storage remain application responsibilities.
 
----
+### Medium: active-key compromise and device compromise are not distinguished
 
-## 3. Key-management gaps (the questions in §14 have hard answers)
+**Evidence:** The proposal protects archived private keys but does not specify how the active private key or Refresh Secret are isolated while in use.
 
-- **Refresh Secret loss = permanent, total loss. No theft = permanent, total compromise.** That's the worst tail behavior of any KMS design. It needs explicit answers: Shamir/social recovery for backup, and — critically — an offline brute-force analysis. Archives give attackers a fast offline oracle (HMAC → HKDF → GCM verify), so any temptation to make the secret human-backupable drops entropy below feasible-brute-force levels.
-- **No Refresh Secret rotation story.** Rotating it means re-encrypting every archive ever; not rotating means the 2024 secret still guards 2034 data.
-- **Archive integrity vs. deletion.** GCM protects entry contents, not existence. Ransomware/attacker deletes archives → data gone. That requires replication, which conflicts with "no servers."
-- **Retention conflicts with compliance.** Keeping a decade of private keys is a liability under GDPR/PCI-style regimes; crypto-shredding (destroy per-file KEKs to destroy data) is incompatible with "archive everything recoverably."
-- **The active private key's storage protection is unspecified** — presumably plaintext at rest while archives are encrypted, an inconsistency an attacker will simply exploit instead of touching the archives.
+**Impact:** Archive encryption does not protect keys from a process or device compromise that can read them in memory. The claimed benefit of per-epoch isolation depends on the attacker not also obtaining the root secret or archives.
 
----
+**Recommendation:** Document the compromise assumptions and use platform key protection where available. Do not claim isolation beyond what the storage and execution environment enforces.
 
-## 4. What the redesign should look like
+### Medium: epoch representation and clock rollback can break key lookup
 
-The insight worth salvaging: **separate sender-facing keys from storage-facing keys.**
+**Evidence:** The proposal defines an epoch as a division of Unix time but does not define its byte encoding or behavior after clock rollback, snapshot restore, or device time correction.
 
-1. **One static recipient KEM keypair** (X25519 or ML-KEM, via HPKE/RFC 9180). Senders wrap per-message DEKs to it. No per-epoch manifests, no per-minute keygen, manifests are cacheable forever.
-2. **Recipient-side, per-epoch storage KEKs:** after decryption, re-wrap retained DEKs under `HKDF(RefreshSecret, epoch, salt)` KEKs. This gives you everything the RSA rotation was trying to give you — time-organized storage keys, per-epoch containment *if* the refresh secret lives in counter-constrained secure hardware, full historical recovery — at ~zero marginal cost.
-3. **If forward secrecy matters for a data class, use a ratchet (Signal-style key erasure) for that class** and accept that erased data is unrecoverable. "Recoverable" and "forward-secret" must be per-data-class choices, not one global mechanism.
-4. Authenticate metadata as AAD, version the envelope format, define chunk nonces, and put the manifest/identity authentication problem (key transparency) in scope rather than out of it.
+**Impact:** Implementations can derive different archive keys for the same nominal epoch, or accidentally reuse an epoch/key after rollback. A recipient cannot recreate a missed random RSA key pair from its epoch number.
 
-This answers the research question honestly: yes, the primitives combine — but the combination that works is the one *without* per-epoch asymmetric keys, and its security rests entirely on Refresh Secret custody, which is exactly the property an encrypted keystore already has.
+**Recommendation:** Define canonical epoch encoding, key IDs, clock correction behavior, and explicit missed-epoch recovery. Never assume a time counter can regenerate randomly generated asymmetric keys.
 
----
+### Medium: a public-key fingerprint does not authenticate the recipient
 
-## 5. Credit where due
+**Evidence:** The proposal relies on authenticated manifests and independently verified fingerprints but does not define how initial trust is established or recovered after signing-key compromise.
 
-- Correct hybrid-encryption shape (random DEK + key wrap + AEAD), RSA-PSS for signing and RSA-OAEP for encryption as *separate* keys, HKDF with per-entry random salts, and explicit acknowledgment that rotation ≠ forward secrecy. The limitations and roadmap sections are more honest than most protocol proposals. The main correction is structural, not cryptographic: the primitives are fine; the time-rotation layer around them is the part doing no work.
+**Impact:** If the public key or manifest-signing key is substituted before verification, senders can encrypt to an attacker-controlled key. A valid signature only proves that a manifest was signed by a key; it does not prove that the key belongs to the intended identity.
+
+**Recommendation:** Specify identity bootstrap, key rotation, revocation, and stale-manifest behavior. Treat key transparency or another trust-distribution method as part of the protocol.
+
+### Medium: rollback, deletion, and replay defenses need durable state
+
+**Evidence:** The proposal mentions replay and historical archives but does not specify sequence state, archive-set versioning, rollback detection, or replicated backup behavior.
+
+**Impact:** Valid messages can be replayed, and an attacker or storage failure can delete or roll back archives even when individual archive entries use authenticated encryption. Replication improves availability but creates additional copies of sensitive material.
+
+**Recommendation:** Define durable replay state, archive-set integrity and rollback protection, retention, replication, and recovery authorization. A process-local in-memory set is not sufficient for a multi-device deployment.
+
+### Medium: epoch key derivation is not an entropy or password-hardening mechanism
+
+**Evidence:** The proposal uses HMAC and HKDF with a permanent Refresh Secret and public epoch/salt inputs.
+
+**Impact:** Public salts diversify derived keys but do not add secret entropy. HKDF does not turn a weak or human-chosen secret into a strong key. Ambiguous epoch encodings can also create interoperability failures.
+
+**Recommendation:** Generate the root secret from a cryptographically secure random source, define canonical fixed-width epoch encoding and context separation, and document that compromise of the root still compromises all derivable epochs.
+
+### Medium: captured ciphertext remains exposed to later recipient-key compromise
+
+**Evidence:** Senders encrypt DEKs to recipient public keys and historical private keys are retained or recoverable.
+
+**Impact:** An attacker who records ciphertext and later obtains the corresponding private key can decrypt those recordings. Time-bounded manifests do not prevent this if old keys remain recoverable.
+
+**Recommendation:** State the confidentiality lifetime and endpoint-compromise assumptions. If forward secrecy is required, use a reviewed protocol with key evolution and erasure, accepting that erased messages cannot be restored.
+
+## Overall assessment
+
+The proposal uses a familiar hybrid-encryption pattern, but its security case is incomplete. Its principal risk is key lifecycle and recovery: the permanent Refresh Secret governs all retained archives, while time-based RSA rotation creates substantial operational cost and depends on a manifest-distribution system that is not specified. The prototype addresses some message-integrity and sender-authentication gaps, but does not solve key bootstrap, secure storage, durable replay, recovery, or forward secrecy. Do not use this design for production data until the threat model, wire format, recovery model, and independent review are complete.
+
+## References
+
+See the follow-up standards listed in [`RESEARCH.md`](RESEARCH.md), especially RFC 5869 for HKDF, RFC 9180 for HPKE, NIST SP 800-57 for key management, and NIST SP 800-38D for GCM.
