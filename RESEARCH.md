@@ -1,504 +1,144 @@
+# XSRO: Cryptographic Design Research
 
-# XSRO
-## eXtended Secure Rotating Objects
-### Cryptographic Protocol Research & Technical Proposal
-Version: 0.1.0
-Status: Experimental / Proof of Concept
-Implementation: TypeScript + JavaScript
-Architecture: Decentralized / Serverless
+**Scope:** Review of the proposed XSRO protocol in this repository. No implementation or independent cryptographic audit was available for this review.
 
----
+**Status:** Experimental design analysis; not a protocol specification or production recommendation.
 
-# 1. INTRODUCTION
+## Executive summary
 
-XSRO is an experimental cryptographic architecture designed around
-time-based cryptographic key rotation, asymmetric encryption,
-and historical key recovery.
+XSRO combines established cryptographic primitives, but the proposed lifecycle does not establish a useful security property merely by changing an RSA key every 60 seconds. Its strongest security boundary is the long-lived Refresh Secret: anyone who obtains it can derive archive keys for arbitrary epochs and attempt to recover every retained private key. Keeping historical keys recoverable therefore creates an explicit trade-off with key-erasure-based forward secrecy.
 
-The central concept is to introduce a TOTP-like refresh mechanism
-into a public-key encryption architecture.
+The current proposal also leaves important correctness and protocol details undefined: what key epoch an envelope names, how senders learn current keys, how envelope metadata is authenticated, how replay is handled, and how recovery works after missed epochs. These are design blockers, not just implementation details.
 
-Instead of relying on one permanent encryption key, XSRO uses
-time-based epochs to organize encryption keys and their lifecycle.
+**Recommendation:** Do not implement the per-minute RSA design as specified. First define the threat model and whether historical recovery or forward secrecy is required for each data class. For recoverable data, use a well-specified, versioned hybrid-encryption envelope and a separately designed, access-controlled backup/key-management system. For forward-secret messaging, use a reviewed ratcheting protocol with key erasure and accept that erased messages cannot be recovered. Treat epoch-derived archive encryption as defense in depth only; it is not a substitute for secure key storage, revocation, or a recovery design.
 
-Each epoch represents a defined period during which a particular
-encryption key is active.
+## 1. Proposed design at a glance
 
-The initial proposed epoch duration is 60 seconds.
+The proposal describes 60-second epochs, an epoch-specific RSA-OAEP recipient key pair, and a persistent 256-bit Refresh Secret. The secret and epoch counter produce an HMAC value; HKDF derives an archive key; AES-GCM encrypts the expired epoch's private key. Senders encrypt a random data-encryption key (DEK) to the recipient's published RSA key and encrypt message data with AES-GCM. An identity signing key is intended to authenticate public-key manifests.
 
-XSRO aims to provide:
+The hybrid-encryption shape is conventional. The unresolved risk is primarily in key lifecycle, distribution, recovery, and protocol composition—not in inventing a new cipher.
 
-- Automatic cryptographic key rotation.
-- Public-key-based encryption.
-- Private-key-based decryption.
-- Time-dependent refresh key generation.
-- Encrypted historical key archives.
-- Historical data recovery.
-- Decentralized operation without mandatory servers.
-- Support for messaging, file encryption, APIs, and device communication.
+## 2. Security properties and limits
 
-IMPORTANT:
-XSRO is currently a proposed architecture combining established
-cryptographic primitives. It is not a validated new encryption algorithm.
+### 2.1 Rotation is not forward secrecy
 
----
+Changing the active public key can limit exposure to that key **only if** old private keys are removed from active use, remain protected in archives, and senders actually switch to the new key. XSRO instead retains old private keys for recovery. An attacker who obtains the Refresh Secret can calculate the archive key for any epoch and decrypt the corresponding archived keys, subject to access to the archives.
 
-# 2. CORE IDEA
+Consequently:
 
-Traditional asymmetric encryption commonly uses a public/private
-key pair.
+- Compromise of only one active private key may be limited to data encrypted to that key, if archives and the Refresh Secret remain protected.
+- Compromise of the Refresh Secret plus the archives can expose all retained epochs, not just the current one.
+- A process compromise that can read both the active key and Refresh Secret defeats the intended separation.
+- A static secret used to derive every epoch does not provide key evolution with erasure. Deriving an epoch-specific value does not make past values unrecoverable.
 
-XSRO introduces an additional time-dependent refresh mechanism.
+Historical recovery and forward secrecy are different, conflicting goals for the same key material. The design must choose explicitly per data class rather than imply both properties from rotation.
 
-The proposed system contains three primary components:
+### 2.2 The Refresh Secret is a high-impact root of trust
 
-1. Public Key
-2. Private Key
-3. Refresh Secret
+The Refresh Secret is more important than any individual epoch key: loss can make all archives unrecoverable, while theft can enable recovery of all epochs for which archive ciphertext is available. If the application process can derive archive keys, a compromise with memory access can likely capture the secret or derived keys. Encrypting private keys at rest does not protect them while unlocked or in use.
 
-The Refresh Secret is a permanent, high-entropy secret.
+The design needs a concrete storage, backup, access-control, rotation, and revocation model. A human-memorable backup is not an adequate substitute for a uniformly random secret; the entropy and recovery mechanism must be specified and assessed. Hardware-backed storage may reduce extraction risk, but it does not by itself solve backup, device loss, authorization, or recovery.
 
-It generates different refresh values depending on the current
-time epoch.
+### 2.3 Rotation has operational costs and conditional value
 
-Unlike conventional TOTP, which produces a short numeric code,
-XSRO generates a full-length cryptographic value.
+One RSA key pair per 60-second epoch means up to 525,600 generated pairs per identity per 365-day year. If each archived private-key entry occupies roughly 1–2 kB, the raw archive payload is roughly 0.5–1.1 GB per identity per year, before indexes, metadata, replication, and backups. These are illustrative estimates, not measured XSRO benchmarks; actual key encoding, platform performance, and archive format matter.
 
-This value is used to derive encryption keys protecting archived
-private-key material.
+Frequent asymmetric key generation also increases CPU, energy, storage, synchronization, and backup demands. The proposal does not demonstrate that this cost buys a meaningful security property over a slower-changing recipient key plus independently designed DEK protection and retention controls.
 
----
+## 3. Correctness and protocol gaps
 
-# 3. KEY ARCHITECTURE
+### 3.1 Epoch and key identification
 
-## A. Public Key
+An envelope must identify the exact recipient key used to wrap its DEK. The sender's local clock is not sufficient: the epoch label should be derived from the authenticated manifest/key record actually selected, and the envelope should carry a stable key identifier. If a recipient misses an epoch, it cannot recreate a randomized RSA key pair from its epoch number. The protocol must define what senders do with stale manifests, how skew is tolerated, and how missing keys are recovered.
 
-The public key can be distributed to authorized senders.
+### 3.2 Public-key distribution and revocation
 
-Its purpose is to encrypt data-encryption keys for the recipient.
+Signing a manifest does not establish that the signing key belongs to the intended recipient. The proposal mentions out-of-band fingerprint verification but does not define identity-key rotation, compromised-key revocation, manifest validity, stale-manifest handling, or transparency. Requiring frequent manifest refresh also conflicts with disconnected operation and the serverless claim; allowing indefinite caching weakens the practical effect of rotation.
 
-It does not need to be secret.
+These are protocol requirements. They cannot be solved by choosing a stronger encryption primitive.
 
-## B. Private Key
+### 3.3 Envelope authentication and versioning
 
-The private key is used to recover encrypted data-encryption keys.
+The format needs an unambiguous canonical encoding, protocol version, suite/algorithm identifiers, recipient key ID, and explicit length and encoding rules. Bind relevant envelope metadata—including version, recipient key ID, epoch, and wrapped DEK—to the AEAD operation as associated data, or provide an equivalent authenticated construction. Otherwise, components can be substituted or interpreted inconsistently across versions even when the message ciphertext itself has a valid tag.
 
-Each encryption epoch can have its own asymmetric key pair.
+Specify the AES-GCM nonce size and uniqueness rules for each key. If files are chunked, define per-chunk nonce derivation, ordering, final-chunk handling, and authenticated file metadata; do not assume a single-message envelope automatically defines safe streaming encryption.
 
-Historical private keys are retained in encrypted archive form.
+### 3.4 Sender authenticity and replay
 
-## C. Refresh Secret
+Encryption to a recipient's public key does not authenticate the sender. If sender identity matters, define a separate authentication mechanism and how it is bound to the envelope. AES-GCM also does not reject a previously valid envelope on its own; applications that need replay prevention must define message identifiers or sequence numbers and receiver-side state, including persistence and duplicate handling.
 
-The Refresh Secret is a permanent 256-bit secret.
+### 3.5 Archive integrity, availability, and retention
 
-It is used with HMAC-SHA-256 to generate time-dependent
-refresh values.
+Authenticated encryption can detect modification of an archive entry, but it cannot prevent deletion, rollback to an older archive set, or loss of the device holding the only copy. Replication and backup improve availability but expand the number of places that need protection. Define retention and deletion policies, archive-set integrity/rollback protection, and how a user restores keys without restoring a compromised secret.
 
-The Refresh Secret must remain confidential.
+### 3.6 Epoch derivation does not solve key lifecycle
 
-It must never be published alongside public encryption keys.
+The original proposal leaves the epoch's byte encoding, domain separation, and clock rollback behavior unspecified. Different encodings of the same integer can derive different keys; clock rollback or a restored device snapshot can also repeat an epoch and key. Specify a canonical fixed-width encoding and purpose-specific context, and define recovery from clock changes. These measures improve interoperability and prevent accidental cross-purpose key reuse, but they do not make a static Refresh Secret forward-secret.
 
-## D. Refresh Key
+The random HKDF salt is public diversification input, not a second secret and not entropy that strengthens a weak Refresh Secret. HKDF is a key derivation function, not a password-hardening function. A secret intended for this role must be generated with sufficient random entropy and protected as key material.
 
-The Refresh Key is generated using:
+### 3.7 Rotation does not revoke already distributed keys
 
-RefreshKey = HMAC-SHA256(RefreshSecret, EpochCounter)
+An attacker who copies a public manifest can retain it indefinitely. A sender using a stale key can create ciphertext the recipient may still decrypt, but only if the matching old private key remains available. Revocation therefore requires distribution and sender behavior, not just generating a new pair. The design has no defined policy for accepting or rejecting old key IDs, nor for recovering messages encrypted to keys that were intentionally destroyed.
 
-The initial epoch duration is 60 seconds.
+### 3.8 Static recipient encryption does not protect stored ciphertext after key compromise
 
-Each epoch produces a different refresh value.
+If a sender encrypts data to a long-lived recipient public key, an attacker who records ciphertext and later obtains the corresponding private key can decrypt the recordings. A short key-validity interval does not change this if old private keys are retained or recoverable. This matters when confidentiality must survive future endpoint compromise or cryptographic advances; the required confidentiality lifetime and migration plan must be stated.
 
-The refresh value is used as input to HKDF to derive an
-archive-encryption key.
+### 3.9 No sender trust, availability, or resource bounds are defined
 
----
+A public-key fingerprint identifies key bytes but does not prove whose key they are. A valid signature likewise only authenticates a manifest relative to a signing key that the sender already trusts. The proposal does not specify how that trust is established or recovered after identity-key compromise.
 
-# 4. TIME-BASED EPOCH SYSTEM
+The envelope and archive designs also have no maximum sizes, streaming rules, archive-set versioning, or persistent replay state. A network service built directly on an unbounded in-memory prototype could be exposed to resource exhaustion; a process-local replay set is cleared on restart and cannot coordinate multiple devices. These operational properties need explicit limits and durable state before deployment.
 
-XSRO divides time into fixed intervals.
+## 4. Recommended design direction
 
-Initial configuration:
+1. **Write a threat model first.** Identify attacker capabilities, device compromise assumptions, required retention, recovery actors, and confidentiality lifetime. State separately whether each data class needs historical recovery, forward secrecy, sender authentication, or post-compromise recovery.
+2. **Remove per-minute RSA generation unless a measured requirement justifies it.** Use a reviewed key-establishment/envelope protocol and rotate keys at a rate supported by the threat model and distribution system. Do not claim that rotation alone provides forward secrecy.
+3. **Separate message encryption from backup encryption.** Use fresh random DEKs for messages. Design any re-wrapping, archival, and recovery path as a distinct, explicitly authorized subsystem with its own keys and retention rules. A deterministic epoch KDF rooted in one permanent secret should be treated as a single-root compromise domain.
+4. **Choose recovery or erasure deliberately.** For data requiring forward secrecy, use a reviewed ratcheting protocol and erase obsolete keys; recovery of erased content is intentionally unavailable. For recoverable archives, document that compromise of the recovery root may expose retained history and protect it accordingly.
+5. **Specify and test the wire format before interoperability work.** Include canonical encoding, authenticated metadata, key IDs, algorithm negotiation rules, nonce constraints, replay behavior, errors, and version migration. Add test vectors for independent implementations.
+6. **Get independent cryptographic review before production use.** Prototype tests establish functional behavior, not security. Do not describe XSRO as secure or production-ready without a reviewed specification, implementation audit, and operational recovery testing.
 
-PERIOD = 60 seconds
+## 5. Open research questions
 
-Epoch calculation:
+- What attacker can access the recipient device, process memory, active keys, backups, or the Refresh Secret?
+- Is the primary goal recoverable encrypted storage, asynchronous messaging, or both?
+- What is the acceptable loss window and recovery time after device loss or missed epochs?
+- How are identity keys authenticated, rotated, revoked, and transparently published?
+- Who may restore historical keys, and how is that authorization audited?
+- What retention and cryptographic-deletion policy applies to each data class?
+- What measured threat justifies a 60-second asymmetric cryptoperiod?
+- What are the required confidentiality lifetime and post-quantum migration needs?
 
-Epoch = floor(UnixTimestamp / PERIOD)
+## 6. References for follow-up
 
-Example:
+These standards and specifications are starting points for a protocol design; citing them does not imply XSRO conforms to them.
 
-Epoch 1000 -> Refresh Key A
-Epoch 1001 -> Refresh Key B
-Epoch 1002 -> Refresh Key C
-Epoch 1003 -> Refresh Key D
+- Krawczyk and Eronen, [RFC 5869: HMAC-based Extract-and-Expand Key Derivation Function (HKDF)](https://www.rfc-editor.org/rfc/rfc5869)
+- Barnes et al., [RFC 9180: Hybrid Public Key Encryption (HPKE)](https://www.rfc-editor.org/rfc/rfc9180)
+- NIST, [SP 800-57 Part 1 Rev. 5: Recommendation for Key Management](https://csrc.nist.gov/pubs/sp/800/57/pt1/r5/final)
+- NIST, [SP 800-38D: Recommendation for Block Cipher Modes of Operation: GCM and GMAC](https://csrc.nist.gov/pubs/sp/800/38/d/final)
+- NIST, [FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard (ML-KEM)](https://csrc.nist.gov/pubs/fips/203/final)
+- Signal, [The Double Ratchet Algorithm](https://signal.org/docs/specifications/doubleratchet/)
+- Node.js, [Crypto API](https://nodejs.org/api/crypto.html) and [Test runner](https://nodejs.org/api/test.html)
 
-Each epoch has an associated encryption key pair.
+## 7. TypeScript reference prototype
 
-The system identifies encrypted data using its corresponding
-epoch identifier.
+`src/xsro.ts` is an executable experiment, not an implementation of the original per-minute protocol. It uses RSA-OAEP-SHA-256 to wrap a fresh 256-bit message key, AES-256-GCM for each message, and Ed25519 signatures to authenticate the envelope against a sender public key supplied by the caller. It binds the recipient key ID, sender key ID, and wrapped key into AEAD associated data, caps messages at 16 MiB, and requires a replay-store implementation. Historical RSA private keys can be archived under a separately supplied random 32-byte archive root key; HKDF-SHA-256 derives a distinct archive key from that root, a fresh per-entry salt, and a purpose/key-ID context.
 
-The epoch identifier is metadata, not a secret.
+Run with Node.js 22.6 or newer:
 
-IMPORTANT:
-The epoch duration is configurable and must be evaluated against
-the application's threat model.
+```sh
+npm install
+npm test
+npm run typecheck
+```
 
----
+The tests cover message and archive round trips, key rotation with historical recovery, modified ciphertext and wrapped-key rejection, sender signature and wrong-key rejection, strict envelope parsing, message-size limits, and replay-store behavior.
 
-# 5. ENCRYPTION ARCHITECTURE
+The prototype deliberately does **not** solve sender-key bootstrap or manifest distribution, secure storage or backup of the archive root key, durable replay protection, key revocation, streaming/large-file handling, forward secrecy, or post-quantum migration. Its example `InMemoryReplayStore` is process-local, loses state on restart, and is unbounded; real deployments must provide durable, atomic replay storage. Private keys are exported as PEM and handled in process memory; zeroing temporary buffers cannot reliably erase runtime copies or strings. These are known limits, not claims of security.
 
-XSRO uses hybrid encryption.
+## Conclusion
 
-Instead of encrypting large files directly using RSA,
-it generates a random symmetric data-encryption key.
-
-Proposed encryption process:
-
-1. Sender obtains the recipient's authenticated public-key manifest.
-2. Sender verifies the manifest signature.
-3. Sender generates a random 256-bit AES data key.
-4. Sender encrypts the message using AES-256-GCM.
-5. Sender encrypts the AES data key using the recipient's RSA public key.
-6. Sender stores the ciphertext, encrypted data key, IV, and epoch.
-7. Recipient retrieves the corresponding archived private key.
-8. Recipient decrypts the encrypted data key.
-9. Recipient decrypts the original message.
-
-Encryption structure:
-
-ENVELOPE = {
-    version,
-    epoch,
-    iv,
-    wrappedKey,
-    ciphertext
-}
-
-The ciphertext is protected using authenticated encryption.
-
----
-
-# 6. REFRESH KEY GENERATION
-
-The refresh mechanism is inspired by TOTP.
-
-However, XSRO does not use a six-digit OTP.
-
-It uses a full-length HMAC output.
-
-Proposed algorithm:
-
-Epoch = floor(UnixTime / 60)
-
-RefreshKey = HMAC-SHA256(
-    RefreshSecret,
-    Epoch
-)
-
-The output is 256 bits.
-
-The refresh key is then passed through HKDF-SHA-256.
-
-ArchiveKey = HKDF-SHA256(
-    RefreshKey,
-    RandomSalt,
-    "XSRO-ARCHIVE-V1"
-)
-
-The derived ArchiveKey protects the archived private key.
-
-A unique random salt is generated for each archive entry.
-
----
-
-# 7. PRIVATE KEY ARCHIVING
-
-Historical private keys must remain recoverable.
-
-When an epoch expires:
-
-1. Stop using its public key for new encryption.
-2. Preserve its corresponding private key.
-3. Derive the appropriate epoch Refresh Key.
-4. Derive an archive-encryption key using HKDF.
-5. Encrypt the private key using AES-256-GCM.
-6. Store the encrypted private key with its epoch metadata.
-
-Archive structure:
-
-ARCHIVE = {
-    epoch,
-    salt,
-    iv,
-    encryptedPrivateKey
-}
-
-Historical recovery:
-
-1. Retrieve the requested archive.
-2. Read its epoch identifier.
-3. Regenerate the corresponding Refresh Key.
-4. Derive the archive-encryption key.
-5. Decrypt the archived private key.
-6. Use the recovered private key to decrypt historical data.
-
-The archive must preserve the information required to recover
-the historical key.
-
-The Refresh Secret must also remain securely backed up.
-
----
-
-# 8. DECENTRALIZED ARCHITECTURE
-
-XSRO is initially designed without mandatory servers.
-
-The recipient manages:
-
-- Permanent identity signing key.
-- Refresh Secret.
-- Active encryption key.
-- Historical private-key archives.
-
-The sender receives:
-
-- Recipient identity public key.
-- Authenticated encryption public-key manifest.
-
-The sender does not need the recipient's Refresh Secret.
-
-The recipient's identity signing key authenticates each
-epoch-specific public-key manifest.
-
-A recipient identity public key must be authenticated independently,
-for example through a trusted fingerprint exchange.
-
-Without this step, an attacker could substitute a malicious
-public key.
-
----
-
-# 9. CRYPTOGRAPHIC PRIMITIVES
-
-Initial prototype configuration:
-
-Identity signing:
-RSA-PSS 3072-bit
-
-Epoch encryption:
-RSA-OAEP 3072-bit
-
-Refresh generation:
-HMAC-SHA-256
-
-Key derivation:
-HKDF-SHA-256
-
-Message encryption:
-AES-256-GCM
-
-Archive encryption:
-AES-256-GCM
-
-Random generation:
-Cryptographically secure random generator
-
-These are established cryptographic primitives.
-
-XSRO combines them into an experimental key-management architecture.
-
----
-
-# 10. SUPPORTED APPLICATIONS
-
-## A. Secure Messaging
-
-Messages are encrypted using epoch-specific recipient keys.
-
-Historical messages can remain decryptable using archived keys.
-
-## B. Secure File Storage
-
-Files can be encrypted using randomly generated AES keys.
-
-Their encrypted data keys are associated with specific epochs.
-
-## C. API Communication
-
-Applications can exchange encrypted payloads using
-authenticated public-key manifests.
-
-## D. Enterprise Communication
-
-Organizations can experiment with automatic encryption-key
-rotation and historical recovery.
-
-## E. IoT Devices
-
-Connected devices can use epoch-based key management.
-
-Implementation must account for clock synchronization,
-limited storage, and device recovery.
-
-## F. Backup Encryption
-
-Historical encryption keys can be retained in protected archives
-to recover older encrypted backups.
-
----
-
-# 11. SECURITY OBJECTIVES
-
-XSRO should eventually be evaluated against the following threats:
-
-1. Unauthorized access to encrypted data.
-2. Theft of historical private-key archives.
-3. Public-key substitution attacks.
-4. Replay attacks.
-5. Refresh Secret compromise.
-6. Device compromise.
-7. Clock manipulation.
-8. Archive modification.
-9. Key synchronization failures.
-10. Loss of historical recovery material.
-
-The design must also consider forward secrecy.
-
-IMPORTANT:
-Rotating RSA keys does not automatically provide forward secrecy.
-
-If an attacker obtains the Refresh Secret and all archived
-private keys, historical data may become accessible.
-
-A separate forward-secure key-evolution design would be needed
-to address this threat.
-
----
-
-# 12. CURRENT PROTOTYPE
-
-The first TypeScript prototype implements:
-
-- RSA identity generation.
-- RSA epoch key generation.
-- HMAC refresh generation.
-- HKDF archive key derivation.
-- AES-256-GCM archive encryption.
-- RSA-OAEP data-key wrapping.
-- AES-256-GCM message encryption.
-- RSA-PSS manifest signatures.
-- Historical private-key recovery.
-
-The current prototype operates in one process.
-
-Its archives and secrets are stored in memory.
-
-It is intended for functional experimentation only.
-
-It does not yet implement independent sender and recipient
-storage, secure persistent storage, or a complete distributed
-key exchange.
-
----
-
-# 13. DEVELOPMENT ROADMAP
-
-PHASE 1 - FUNCTIONAL PROTOTYPE
-
-- Implement refresh generation.
-- Implement 60-second epochs.
-- Implement message encryption.
-- Implement message decryption.
-- Implement historical key recovery.
-
-PHASE 2 - MULTI-DEVICE TESTING
-
-- Separate sender and recipient.
-- Export public-key manifests.
-- Persist encrypted archives.
-- Test independent decryption.
-- Test clock differences.
-
-PHASE 3 - SECURITY TESTING
-
-- Test archive tampering.
-- Test incorrect refresh secrets.
-- Test incorrect epochs.
-- Test replay attacks.
-- Test public-key substitution.
-- Test compromised-key scenarios.
-
-PHASE 4 - PERFORMANCE
-
-- Benchmark RSA key generation.
-- Benchmark encryption and decryption.
-- Benchmark archive recovery.
-- Test large-file encryption.
-- Evaluate faster key-establishment alternatives.
-
-PHASE 5 - PROTOCOL SPECIFICATION
-
-- Define message formats.
-- Define key lifecycle.
-- Define archive lifecycle.
-- Define recovery policies.
-- Define threat model.
-- Obtain independent cryptographic review.
-
-PHASE 6 - PRODUCTION EVALUATION
-
-- Secure persistent key storage.
-- Backup and recovery mechanisms.
-- Cross-platform implementation.
-- Versioned protocol specification.
-- Independent security audit.
-
----
-
-# 14. KNOWN LIMITATIONS
-
-XSRO is not yet production-ready.
-
-Important unresolved questions:
-
-1. How should Refresh Secrets be backed up?
-2. How should devices synchronize historical archives?
-3. How should a lost device recover its keys?
-4. What happens when a device misses multiple epochs?
-5. How should compromised keys be revoked?
-6. How should public-key manifests be distributed?
-7. How should historical archives eventually be destroyed?
-8. How should forward secrecy be achieved?
-9. Should RSA key generation occur every 60 seconds,
-   or should epochs rotate only symmetric keys?
-10. What is the appropriate cryptoperiod for each application?
-
-A particularly important optimization is to avoid generating
-new 3072-bit RSA key pairs every minute without a demonstrated
-need. A more efficient architecture could use established
-key-establishment mechanisms and rotate symmetric keys.
-
----
-
-# 15. PROJECT GOAL
-
-The goal of XSRO is to investigate whether a decentralized,
-time-aware key-management architecture can provide useful
-automatic key rotation while maintaining controlled access
-to historical encrypted data.
-
-The primary research question:
-
-"Can time-dependent refresh-key derivation, asymmetric
-encryption, and encrypted historical key archives be combined
-into a practical, secure, decentralized encryption architecture?"
-
-XSRO is an experimental cryptographic protocol proposal.
-
-Its security, performance, and practical advantages must be
-demonstrated through testing and independent analysis.
-
----
-
-END OF XSRO RESEARCH DOCUMENT
- find flaws in this design
+XSRO is a useful research question about key lifecycle and historical recovery, but the present design does not establish that 60-second RSA rotation improves security enough to justify its costs. The persistent Refresh Secret and retained archives define the real compromise boundary. A credible next version should narrow its goals, formalize that boundary, specify distribution and recovery, and use an established protocol construction rather than treating time-based derivation as a security property by itself.
