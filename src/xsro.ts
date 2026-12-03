@@ -25,6 +25,12 @@ const GCM_TAG_BYTES = 16;
 const RSA_MIN_BITS = 3072;
 const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = 64 * 1024;
+const KEY_ID_BYTES = 32;
+const ENVELOPE_AAD_DOMAIN = "XSRO/v1/envelope/aad";
+const ENVELOPE_SIG_DOMAIN = "XSRO/v1/envelope/sig";
+const ARCHIVE_AAD_DOMAIN = "XSRO/v1/archive/aad";
+const FIELD_TYPE_STRING = 0;
+const FIELD_TYPE_NUMBER = 1;
 
 export interface RecipientKeyPair {
   publicKeyPem: string;
@@ -115,6 +121,9 @@ export function encryptMessage(
   plaintext: Uint8Array,
   senderPrivateKeyPem: string,
 ): Envelope {
+  if (!(plaintext instanceof Uint8Array)) {
+    throw new TypeError("plaintext must be a Uint8Array");
+  }
   if (plaintext.byteLength > MAX_MESSAGE_BYTES) {
     throw new RangeError(`Messages must not exceed ${MAX_MESSAGE_BYTES} bytes`);
   }
@@ -189,6 +198,14 @@ export function decryptMessage(
     throw new InvalidEnvelopeError();
   }
 
+  // The signature above authenticates the message ID. Claim it before the
+  // expensive RSA private operation so a captured envelope cannot be replayed
+  // to force unbounded private-key work. A malformed envelope from an
+  // authenticated sender may burn its own ID; that is preferable to a DoS.
+  if (!replayStore.claim(envelope.messageId)) {
+    throw new InvalidEnvelopeError();
+  }
+
   let dek: Buffer;
   try {
     dek = privateDecrypt(
@@ -203,7 +220,6 @@ export function decryptMessage(
     throw new InvalidEnvelopeError();
   }
 
-  let plaintext: Buffer;
   try {
     if (dek.length !== AES_KEY_BYTES) {
       throw new InvalidEnvelopeError();
@@ -216,7 +232,7 @@ export function decryptMessage(
     );
     decipher.setAAD(envelopeAad(envelope));
     decipher.setAuthTag(decodeBase64Url(envelope.tag));
-    plaintext = Buffer.concat([
+    return Buffer.concat([
       decipher.update(decodeBase64Url(envelope.ciphertext)),
       decipher.final(),
     ]);
@@ -228,16 +244,6 @@ export function decryptMessage(
   } finally {
     dek.fill(0);
   }
-
-  try {
-    if (!replayStore.claim(envelope.messageId)) {
-      throw new InvalidEnvelopeError();
-    }
-    return plaintext;
-  } catch (error) {
-    plaintext.fill(0);
-    throw error;
-  }
 }
 
 export function archivePrivateKey(
@@ -246,6 +252,7 @@ export function archivePrivateKey(
   keyId: string,
 ): PrivateKeyArchive {
   assertArchiveRootKey(archiveRootKey);
+  assertKeyId(keyId);
   const privateKey = parseRsaPrivateKey(privateKeyPem);
   if (publicKeyId(createPublicKey(privateKey)) !== keyId) {
     throw new TypeError("Private key does not match keyId");
@@ -376,46 +383,74 @@ function assertArchiveRootKey(key: Uint8Array): void {
 }
 
 function envelopeAad(envelope: Envelope): Buffer {
-  return Buffer.from(
-    JSON.stringify([
-      envelope.version,
-      envelope.suite,
-      envelope.recipientKeyId,
-      envelope.senderKeyId,
-      envelope.messageId,
-      envelope.wrappedKey,
-    ]),
-    "utf8",
-  );
+  return encodeCanonical(ENVELOPE_AAD_DOMAIN, [
+    envelope.version,
+    envelope.suite,
+    envelope.recipientKeyId,
+    envelope.senderKeyId,
+    envelope.messageId,
+    envelope.wrappedKey,
+  ]);
 }
 
 function envelopeSignatureInput(envelope: Envelope): Buffer {
-  return Buffer.from(
-    JSON.stringify([
-      envelope.version,
-      envelope.suite,
-      envelope.recipientKeyId,
-      envelope.senderKeyId,
-      envelope.messageId,
-      envelope.nonce,
-      envelope.wrappedKey,
-      envelope.ciphertext,
-      envelope.tag,
-    ]),
-    "utf8",
-  );
+  return encodeCanonical(ENVELOPE_SIG_DOMAIN, [
+    envelope.version,
+    envelope.suite,
+    envelope.recipientKeyId,
+    envelope.senderKeyId,
+    envelope.messageId,
+    envelope.nonce,
+    envelope.wrappedKey,
+    envelope.ciphertext,
+    envelope.tag,
+  ]);
 }
 
 function archiveAad(archive: PrivateKeyArchive): Buffer {
-  return Buffer.from(
-    JSON.stringify([
-      archive.version,
-      archive.suite,
-      archive.keyId,
-      archive.salt,
-    ]),
-    "utf8",
-  );
+  return encodeCanonical(ARCHIVE_AAD_DOMAIN, [
+    archive.version,
+    archive.suite,
+    archive.keyId,
+    archive.salt,
+  ]);
+}
+
+// Deterministic, length-prefixed encoding with a domain string. JSON is not a
+// wire-format contract: field boundaries and number/string types must not be
+// left to another language's serializer.
+function encodeCanonical(domain: string, fields: readonly (string | number)[]): Buffer {
+  const parts: Buffer[] = [];
+  appendLengthPrefixed(parts, Buffer.from(domain, "utf8"));
+  const count = Buffer.allocUnsafe(4);
+  count.writeUInt32BE(fields.length, 0);
+  parts.push(count);
+  for (const field of fields) {
+    if (typeof field === "number") {
+      if (!Number.isSafeInteger(field) || field < 0) {
+        throw new TypeError("Invalid numeric field");
+      }
+      parts.push(Buffer.from([FIELD_TYPE_NUMBER]));
+      appendLengthPrefixed(parts, Buffer.from(String(field), "utf8"));
+    } else {
+      parts.push(Buffer.from([FIELD_TYPE_STRING]));
+      appendLengthPrefixed(parts, Buffer.from(field, "utf8"));
+    }
+  }
+  return Buffer.concat(parts);
+}
+
+function appendLengthPrefixed(parts: Buffer[], bytes: Buffer): void {
+  const length = Buffer.allocUnsafe(4);
+  length.writeUInt32BE(bytes.length, 0);
+  parts.push(length, bytes);
+}
+
+function assertKeyId(keyId: string): void {
+  const decoded = decodeBase64Url(keyId, KEY_ID_BYTES);
+  if (decoded.length !== KEY_ID_BYTES) {
+    throw new TypeError(`keyId must be a ${KEY_ID_BYTES}-byte base64url value`);
+  }
 }
 
 function decodeBase64Url(value: string, maxBytes = Number.MAX_SAFE_INTEGER): Buffer {
@@ -443,13 +478,6 @@ function hasExactKeys(value: Record<string, unknown>, keys: readonly string[]): 
   const actual = Object.keys(value).sort();
   const expected = [...keys].sort();
   return actual.length === expected.length && actual.every((key, index) => key === expected[index]);
-}
-
-function requiredString(value: unknown, name: string): string {
-  if (typeof value !== "string" || value.length === 0) {
-    throw new TypeError(`Invalid ${name}`);
-  }
-  return value;
 }
 
 function requiredBase64UrlString(
@@ -486,8 +514,8 @@ function parseEnvelope(input: unknown): Envelope {
   const envelope: Envelope = {
     version: ENVELOPE_VERSION,
     suite: ENVELOPE_SUITE,
-    recipientKeyId: requiredBase64UrlString(input.recipientKeyId, "recipientKeyId", 32),
-    senderKeyId: requiredBase64UrlString(input.senderKeyId, "senderKeyId", 32),
+    recipientKeyId: requiredBase64UrlString(input.recipientKeyId, "recipientKeyId", KEY_ID_BYTES),
+    senderKeyId: requiredBase64UrlString(input.senderKeyId, "senderKeyId", KEY_ID_BYTES),
     messageId: requiredBase64UrlString(input.messageId, "messageId", 16),
     nonce: requiredBase64UrlString(input.nonce, "nonce", GCM_NONCE_BYTES),
     wrappedKey: requiredBase64UrlString(input.wrappedKey, "wrappedKey", RSA_MIN_BITS / 8),
@@ -500,6 +528,8 @@ function parseEnvelope(input: unknown): Envelope {
     signature: requiredBase64UrlString(input.signature, "signature", 64),
   };
   if (
+    decodeBase64Url(envelope.recipientKeyId).length !== KEY_ID_BYTES ||
+    decodeBase64Url(envelope.senderKeyId).length !== KEY_ID_BYTES ||
     decodeBase64Url(envelope.nonce).length !== GCM_NONCE_BYTES ||
     decodeBase64Url(envelope.wrappedKey).length !== RSA_MIN_BITS / 8 ||
     decodeBase64Url(envelope.tag).length !== GCM_TAG_BYTES ||
@@ -522,17 +552,18 @@ function parsePrivateKeyArchive(input: unknown): PrivateKeyArchive {
   const archive: PrivateKeyArchive = {
     version: ARCHIVE_VERSION,
     suite: ARCHIVE_SUITE,
-    keyId: requiredString(input.keyId, "keyId"),
-    salt: requiredString(input.salt, "salt"),
-    nonce: requiredString(input.nonce, "nonce"),
+    keyId: requiredBase64UrlString(input.keyId, "keyId", KEY_ID_BYTES),
+    salt: requiredBase64UrlString(input.salt, "salt", 32),
+    nonce: requiredBase64UrlString(input.nonce, "nonce", GCM_NONCE_BYTES),
     ciphertext: requiredBase64UrlString(
       input.ciphertext,
       "ciphertext",
       MAX_ARCHIVE_BYTES,
     ),
-    tag: requiredString(input.tag, "tag"),
+    tag: requiredBase64UrlString(input.tag, "tag", GCM_TAG_BYTES),
   };
   if (
+    decodeBase64Url(archive.keyId).length !== KEY_ID_BYTES ||
     decodeBase64Url(archive.salt).length !== 32 ||
     decodeBase64Url(archive.nonce).length !== GCM_NONCE_BYTES ||
     decodeBase64Url(archive.tag).length !== GCM_TAG_BYTES

@@ -94,9 +94,23 @@
 
 **Recommendation:** State the confidentiality lifetime and endpoint-compromise assumptions. If forward secrecy is required, use a reviewed protocol with key evolution and erasure, accepting that erased messages cannot be restored.
 
+## Prototype hardening pass
+
+A review of the TypeScript prototype (`src/xsro.ts`) found five fixable issues. All are fixed and covered by regression tests:
+
+- **Replay claims ran after the RSA unwrap.** A captured, validly signed envelope replayed against a store that rejected it still paid for a full RSA private operation. Measured 15.66 ms per rejected replay before the change and 2.22 ms after. The claim now runs after signature and recipient-key verification but before `privateDecrypt`.
+- **Key IDs were under-validated.** Envelope key IDs were only bounded to 32 bytes, and the archive `keyId` was not validated as base64url at all. Both are now required to be canonical 32-byte base64url values and are rejected before any HKDF work.
+- **Archive salt, nonce, and tag were unbounded before decoding.** `parsePrivateKeyArchive` used a non-validating string check, so a 20 MB field cost ~157 ms and ~18 MB heap before rejection. All three now use bounded decoders and reject oversized input in ~0.3 ms with no measurable allocation.
+- **AAD and signature inputs used `JSON.stringify`.** Replaced with a deterministic length-prefixed encoding and per-purpose domain strings (`XSRO/v1/envelope/aad`, `XSRO/v1/envelope/sig`, `XSRO/v1/archive/aad`).
+- **`plaintext` was not type-checked.** `encryptMessage` now rejects non-`Uint8Array` input at the boundary.
+
+- **A durable replay example was added.** `DirectoryReplayStore` uses `O_CREAT | O_EXCL` for atomic, restart-surviving claims on a local filesystem. It is a single-host example, not a multi-device replay solution.
+
+These changes harden the implementation but do not change the protocol's fundamental limits: no forward secrecy, no post-quantum migration, no sender-identity bootstrap, no shared-database replay coordination, no message freshness, and no independent audit.
+
 ## Overall assessment
 
-The proposal uses a familiar hybrid-encryption pattern, but its security case is incomplete. Its principal risk is key lifecycle and recovery: the permanent Refresh Secret governs all retained archives, while time-based RSA rotation creates substantial operational cost and depends on a manifest-distribution system that is not specified. The prototype addresses some message-integrity and sender-authentication gaps, but does not solve key bootstrap, secure storage, durable replay, recovery, or forward secrecy. Do not use this design for production data until the threat model, wire format, recovery model, and independent review are complete.
+The proposal uses a familiar hybrid-encryption pattern, but its security case is incomplete. Its principal risk is key lifecycle and recovery: the permanent Refresh Secret governs all retained archives, while time-based RSA rotation creates substantial operational cost and depends on a manifest-distribution system that is not specified. The prototype addresses some message-integrity and sender-authentication gaps, and the hardening pass closed the replay-ordering, key-ID validation, and encoding issues above, but it does not solve key bootstrap, secure storage, durable replay, recovery, or forward secrecy. Do not use this design for production data until the threat model, wire format, recovery model, and independent review are complete.
 
 ## References
 

@@ -10,8 +10,9 @@ XSRO is an experimental TypeScript project about key rotation, encrypted message
 - Requires the recipient to verify against a caller-pinned sender public key.
 - Archives an old RSA private key using a separate random 32-byte archive root key, HKDF-SHA-256, and AES-256-GCM.
 - Requires a replay-store implementation when decrypting and limits messages to 16 MiB.
+- Claims a message ID after signature verification but before the RSA private-key unwrap, so a rejected replay does not force expensive private-key work.
 
-The envelope binds its version, suite, recipient key ID, sender key ID, message ID, and wrapped key as AEAD associated data. The sender signature covers the envelope metadata, nonce, wrapped key, ciphertext, and authentication tag.
+The envelope binds its version, suite, recipient key ID, sender key ID, message ID, and wrapped key as AEAD associated data. The sender signature covers the envelope metadata, nonce, wrapped key, ciphertext, and authentication tag. Both the AEAD associated data and the signature input use a deterministic, length-prefixed, domain-separated encoding rather than JSON. Envelope and archive key IDs must be canonical 32-byte base64url values.
 
 ## Run
 
@@ -33,6 +34,8 @@ The test suite exercises encryption/decryption, empty and oversized messages, si
 | Envelope changes are rejected | Tests alter signed fields, ciphertext, wrapped key, and metadata | Verified for tested mutations |
 | Sender key is checked | Test decrypts with a different expected sender key | Verified against the caller-supplied key; identity/key distribution is not verified |
 | Duplicate messages are rejected | Same replay store rejects a second successful claim | Verified for the in-memory implementation |
+| Rejected replays avoid the RSA private-key unwrap | Timing regression test compares a rejected replay with a full decrypt | Verified for the in-memory store; the store contract still governs |
+| Key IDs are canonical 32-byte base64url values | Parser and archive tests reject short, non-canonical, and oversized IDs | Verified for tested cases |
 | Replay protection survives restart or multiple processes | Two independent in-memory stores accept the same envelope | **Not provided**, as documented |
 | Archived keys are recoverable with the archive root | Test restores multiple archived private keys and decrypts old envelopes | Verified for this implementation; demonstrates the recovery/forward-secrecy trade-off |
 | Wrong archive root or modified archive is rejected | Archive tampering and wrong-root tests | Verified for tested cases |
@@ -83,13 +86,29 @@ const recoveredPrivateKey = restorePrivateKey(oldKeyArchive, archiveRootKey);
 
 This example uses an in-memory replay store only to demonstrate the API. A real application must supply a durable, atomic implementation of `ReplayStore.claim` that safely coordinates all processes and devices handling the same recipient's messages. Do not copy the example's key handling into a deployed service.
 
+## Durable replay store
+
+`src/directory-replay-store.ts` provides `DirectoryReplayStore`, a single-host example that keeps one exclusive file per claimed message ID. It uses `O_CREAT | O_EXCL`, so the claim is atomic across processes on a local filesystem, and the claim survives process restarts. Message IDs are SHA-256 hashed before use as file names, so input cannot escape the directory.
+
+```ts
+import { DirectoryReplayStore } from "./src/directory-replay-store.ts";
+
+const replayStore = new DirectoryReplayStore("/var/lib/xsro/replay");
+decryptMessage(envelope, recipientPrivateKeyPem, senderPublicKeyPem, replayStore);
+```
+
+Limitations: it creates one file per claimed message and does not prune them; `O_EXCL` atomicity is not guaranteed on every network filesystem. Multi-device deployments need a store backed by a shared database with an atomic unique constraint on the message ID.
+
 ## Limitations and threat model
 
 - **Not a custom cipher:** RSA-OAEP, AES-GCM, Ed25519, and HKDF are established primitives provided by Node.js/OpenSSL. XSRO defines a small envelope and key-archiving composition around them; it does not invent replacement mathematics.
 - **Sender identity depends on key pinning:** A valid signature proves possession of a signing key, not the real-world identity behind it. The application must authenticate and pin the expected sender key, and define rotation and revocation.
 - **No forward secrecy:** Recorded messages can be decrypted if the corresponding recipient private key is later compromised. Archived keys and the archive root key preserve historical access by design.
 - **Archive-root compromise:** Anyone with the archive root key and archive ciphertext can restore all archives protected by that root. The prototype does not store, back up, rotate, or revoke this key.
-- **In-memory replay example:** `InMemoryReplayStore` loses state on restart, is not shared across instances, and grows without bound. Persistent anti-replay behavior depends on an application-provided store.
+- **Replay-store examples:** `InMemoryReplayStore` loses state on restart, is not shared across instances, and grows without bound. `DirectoryReplayStore` survives restarts and coordinates sibling processes on a local filesystem, but it creates one file per claim, does not prune, and does not provide multi-device coordination. Multi-device deployments still need a shared database with an atomic unique constraint.
+- **Replay claim ordering:** the message ID is claimed after signature verification but before the RSA unwrap. A malformed envelope from an authenticated sender can therefore burn its own message ID before decryption fails; this is deliberate to avoid replay-driven private-key work.
+- **No message expiry:** an envelope has no timestamp or freshness window. A captured envelope stays valid indefinitely unless the replay store still remembers its message ID.
+- **AES-GCM is not key-committing:** there is no invisible-salamander/key-commitment protection if a ciphertext is ever decrypted under multiple keys. The current single-recipient, sender-signed flow does not rely on that property, but multi-recipient extensions must address it.
 - **Secrets are not isolated:** Private keys and the archive root key are ordinary values handled in process memory. The prototype does not use an OS keychain, HSM, secure element, or protected backup.
 - **No production transport/API protections:** There is no network service, access control, rate limiting, streaming format, durable archive-set/rollback protection, or bounded JSON parser. The 16 MiB message limit is not a substitute for transport-level limits.
 - **No key directory or revocation protocol:** Key IDs are SHA-256 fingerprints of public-key bytes. A fingerprint does not establish trust or prove who published a key.
