@@ -106,7 +106,11 @@ A review of the TypeScript prototype (`src/xsro.ts`) found five fixable issues. 
 
 - **A durable replay example was added.** `DirectoryReplayStore` uses `O_CREAT | O_EXCL` for atomic, restart-surviving claims on a local filesystem. It is a single-host example, not a multi-device replay solution.
 
-These changes harden the implementation but do not change the protocol's fundamental limits: no forward secrecy, no post-quantum migration, no sender-identity bootstrap, no shared-database replay coordination, no message freshness, and no independent audit.
+These changes harden the implementation but do not change the protocol's fundamental limits: no forward secrecy, no sender-identity bootstrap, no shared-database replay coordination, no message freshness, and no independent audit.
+
+## Post-quantum v3 (HPKE)
+
+Envelope v2 replaced RSA-OAEP wrapping with a hybrid X25519 + ML-KEM-1024 KEM (HKDF-SHA-384 combiner → AES-256-GCM) and hybrid Ed25519 + ML-DSA-87 signatures. Envelope v3 re-expresses the same hybrid scheme as RFC 9180 HPKE base mode (`src/hpke.ts`): QSF combiner `SHA3-256(ss_PQ‖ss_T‖ct_T‖ek_T‖label)` per draft-irtf-cfrg-concrete-hybrid-kems / draft-ietf-hpke-pq, HKDF-SHA-384 key schedule, AES-256-GCM seal. The HPKE core reproduces RFC 9180 Appendix A.1 vectors exactly (DHKEM decap, key schedule, seq-0 ciphertext). Documented deviations: the X25519+ML-KEM-1024 pairing uses unassigned KEM id 0x0043 (registered Category-5 hybrid is MLKEM1024-P384), and component keys are generated independently instead of via seed expansion (no seeded ML-KEM keygen in Node). Rationale unchanged: NIST IR 8547 (final, Oct 2026) deprecates RSA/ECC after 2030 and disallows it after 2035 at every key size, and the Nov 2026 lattice results argue for hybrid combiners rather than pure replacements. V1/v2 envelopes remain decryptable only; the v2 HKDF `info` 1024-byte cap workaround is moot under HPKE's manual expand. Remaining limits unchanged: no forward secrecy, no sender-identity bootstrap, no durable multi-device replay, no message freshness, no independent audit.
 
 ## Overall assessment
 
